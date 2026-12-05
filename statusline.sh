@@ -58,12 +58,22 @@ def access_token():
         return None
     if not isinstance(auth, dict):
         return None
-    for entry in auth.values():
-        if isinstance(entry, dict):
-            key = entry.get("key")
-            if isinstance(key, str) and key:
-                return key
-    return None
+    fallback = None
+    for name, entry in auth.items():
+        if not isinstance(entry, dict):
+            continue
+        key = entry.get("key")
+        if not isinstance(key, str) or not key:
+            continue
+        issuer = entry.get("oidc_issuer") or ""
+        name = name if isinstance(name, str) else ""
+        if name.startswith("cursor::") or issuer.startswith("https://cursor.com"):
+            continue
+        if name.startswith("https://auth.x.ai") or issuer.startswith("https://auth.x.ai"):
+            return key
+        if fallback is None:
+            fallback = key
+    return fallback
 
 
 def fetch_weekly():
@@ -171,8 +181,10 @@ def main():
     if isinstance(model, str) and model:
         parts.append(ellipsize(model, 30))
     used = window.get("used_percentage")
-    if isinstance(used, int):
-        parts.append(f"{used}% ctx")
+    if isinstance(used, bool) or not isinstance(used, (int, float)):
+        used = None
+    if used is not None:
+        parts.append(f"{int(round(used))}% ctx")
     weekly = weekly_segment(data.get("trigger"), data)
     if weekly:
         parts.append(weekly)
