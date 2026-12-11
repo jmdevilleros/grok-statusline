@@ -159,8 +159,10 @@ def main():
     if isinstance(model, str) and model:
         parts.append(ellipsize(model, 30))
     used = window.get("used_percentage")
-    if isinstance(used, int):
-        parts.append(f"{used}% ctx")
+    if isinstance(used, bool) or not isinstance(used, (int, float)):
+        used = None
+    if used is not None:
+        parts.append(f"{int(round(used))}% ctx")
     weekly = weekly_segment(data.get("trigger"), data)
     if weekly:
         parts.append(weekly)
