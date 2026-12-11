@@ -2,15 +2,13 @@
 """Grok status line: cwd, branch, model, context, weekly usage bar."""
 import json
 import os
+import subprocess
 import sys
 import time
-import urllib.error
-import urllib.request
 
 HOME = os.path.expanduser("~")
 CACHE = os.path.join(HOME, ".grok", "statusline-weekly.json")
-AUTH = os.path.join(HOME, ".grok", "auth.json")
-BILLING_URL = "https://cli-chat-proxy.grok.com/v1/billing?format=credits"
+GROK = os.path.join(HOME, ".grok", "bin", "grok")
 CACHE_TTL = 300
 BAR_WIDTH = 16
 
@@ -50,47 +48,37 @@ def write_cache(payload):
         return
 
 
-def access_token():
-    try:
-        with open(AUTH, encoding="utf-8") as handle:
-            auth = json.load(handle)
-    except (OSError, ValueError):
-        return None
-    if not isinstance(auth, dict):
-        return None
-    for entry in auth.values():
-        if isinstance(entry, dict):
-            key = entry.get("key")
-            if isinstance(key, str) and key:
-                return key
-    return None
-
-
 def fetch_weekly():
-    token = access_token()
-    if not token:
-        return None
-    request = urllib.request.Request(
-        BILLING_URL,
-        headers={"Authorization": "Bearer " + token, "Accept": "application/json"},
-    )
+    """Plan usage via `grok usage`, which refreshes its own login."""
+    binary = GROK if os.access(GROK, os.X_OK) else "grok"
     try:
-        with urllib.request.urlopen(request, timeout=3) as response:
-            body = json.loads(response.read().decode("utf-8"))
-    except (OSError, urllib.error.URLError, ValueError, TimeoutError):
+        proc = subprocess.run(
+            [binary, "usage", "--json"],
+            capture_output=True,
+            text=True,
+            timeout=8,
+        )
+    except (OSError, subprocess.TimeoutExpired):
         return None
-    config = body.get("config") if isinstance(body, dict) else None
-    if not isinstance(config, dict):
+    if proc.returncode != 0 or not proc.stdout:
         return None
-    percent = config.get("creditUsagePercent")
-    period = config.get("currentPeriod") if isinstance(config.get("currentPeriod"), dict) else {}
-    kind = period.get("type")
+    try:
+        body = json.loads(proc.stdout)
+    except ValueError:
+        return None
+    if not isinstance(body, dict) or body.get("status") != "ok":
+        return None
+    percent = body.get("usedPercent")
     if not isinstance(percent, (int, float)):
         return None
-    label = {"USAGE_PERIOD_TYPE_WEEKLY": "week", "USAGE_PERIOD_TYPE_MONTHLY": "month"}.get(kind)
+    label = {"weekly": "week", "monthly": "month"}.get(body.get("period"))
     if label is None:
         return None
-    payload = {"label": label, "percent": max(0, min(100, int(round(percent)))), "fetched_at": int(time.time())}
+    payload = {
+        "label": label,
+        "percent": max(0, min(100, int(round(percent)))),
+        "fetched_at": int(time.time()),
+    }
     write_cache(payload)
     return payload
 
@@ -121,9 +109,11 @@ def should_refresh_on_launch(cached, attached):
     return fetched < attached
 
 
-def mark_launch_checked(cached, attached):
+def mark_attempt(cached, attached):
     payload = dict(cached) if isinstance(cached, dict) else {}
-    payload["launch_checked_at"] = attached
+    payload["attempted_at"] = int(time.time())
+    if attached is not None:
+        payload["launch_checked_at"] = attached
     write_cache(payload)
 
 
@@ -131,21 +121,19 @@ def weekly_segment(trigger, data):
     cached = read_cache()
     now = int(time.time())
     attached = session_attached_at(data, now)
-    fresh = (
-        isinstance(cached, dict)
-        and isinstance(cached.get("fetched_at"), int)
-        and now - cached["fetched_at"] < CACHE_TTL
-        and isinstance(cached.get("percent"), int)
-    )
     launch = should_refresh_on_launch(cached, attached)
-    # Busy turns re-run this script constantly. Fetch on the timer, when the
-    # cache is missing or older than the TTL, and once per Grok launch.
-    if trigger == "refresh_interval" or not fresh or launch:
+    has_percent = isinstance(cached, dict) and isinstance(cached.get("percent"), int)
+    attempted = cached.get("attempted_at") if isinstance(cached, dict) else None
+    recent_attempt = isinstance(attempted, int) and now - attempted < CACHE_TTL
+    # Busy turns re-run this script constantly. Hit the network on the timer
+    # and once per launch. A failed attempt waits for the next timer.
+    if trigger == "refresh_interval" or launch or (not has_percent and not recent_attempt):
         fetched = fetch_weekly()
         if fetched is not None:
             cached = fetched
-        elif launch:
-            mark_launch_checked(cached, attached)
+        else:
+            mark_attempt(cached, attached if launch else None)
+            cached = read_cache()
     if not isinstance(cached, dict) or not isinstance(cached.get("percent"), int):
         return None
     percent = max(0, min(100, cached["percent"]))
